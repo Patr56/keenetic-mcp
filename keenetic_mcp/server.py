@@ -160,9 +160,14 @@ async def get_interfaces() -> list[dict]:
     """List all network interfaces with their state, IP address and traffic stats."""
     async with _get_client() as client:
         data = await client.rci_get("show/interface")
-        if not isinstance(data, list):
-            data = [data]
-        return [_interface_to_dict(iface) for iface in data]
+        # response is a dict {name: iface_obj, ...}; numeric keys are switch ports — skip
+        if isinstance(data, dict):
+            ifaces = [v for k, v in data.items() if isinstance(v, dict)]
+        elif isinstance(data, list):
+            ifaces = data
+        else:
+            ifaces = [data]
+        return [_interface_to_dict(iface) for iface in ifaces]
 
 
 @mcp.tool()
@@ -183,7 +188,7 @@ async def get_interface(name: str) -> dict:
 async def get_connected_clients() -> list[dict]:
     """List devices currently connected to the router (DHCP + ARP)."""
     async with _get_client() as client:
-        data = await client.rci({"show": {"ip": {"hotspot": {"host": {}}}}})
+        data = await client.rci({"show": {"ip": {"hotspot": {}}}})
         hosts = data.get("show", {}).get("ip", {}).get("hotspot", {}).get("host", [])
         if not isinstance(hosts, list):
             hosts = [hosts] if hosts else []
@@ -279,7 +284,7 @@ def _host_to_dict(host: Any) -> dict:
         "mac": host.get("mac"),
         "ip": host.get("ip"),
         "hostname": host.get("name") or host.get("hostname"),
-        "interface": host.get("interface"),
+        "interface": host.get("interface", {}).get("name") or host.get("interface") if isinstance(host.get("interface"), dict) else host.get("interface"),
         "active": host.get("active"),
         "registered": host.get("registered"),
         "lease_expire": host.get("expires"),
@@ -305,12 +310,12 @@ def _route_to_dict(route: Any) -> dict:
     if not isinstance(route, dict):
         return {"raw": route}
     return {k: v for k, v in {
-        "destination": route.get("dest"),
-        "mask": route.get("mask"),
+        "destination": route.get("destination"),  # CIDR e.g. "0.0.0.0/0"
         "gateway": route.get("gateway"),
         "interface": route.get("interface"),
         "metric": route.get("metric"),
         "proto": route.get("proto"),
+        "flags": route.get("flags"),
     }.items() if v is not None}
 
 

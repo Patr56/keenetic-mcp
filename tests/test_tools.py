@@ -46,19 +46,19 @@ async def test_get_system_info_omits_none_fields(mock_client):
 # ─── get_interfaces ───────────────────────────────────────────────────────────
 
 async def test_get_interfaces_returns_list(mock_client):
-    mock_client.rci_get.return_value = [
-        {"id": "GigabitEthernet0/0", "state": "up", "address": "192.168.1.1", "mask": "255.255.255.0"},
-        {"id": "Wireguard0", "state": "up"},
-    ]
+    mock_client.rci_get.return_value = {
+        "GigabitEthernet0": {"id": "GigabitEthernet0", "state": "up", "address": "192.168.1.1", "mask": "255.255.255.0"},
+        "Wireguard0": {"id": "Wireguard0", "state": "up"},
+    }
     result = await get_interfaces()
     assert len(result) == 2
-    assert result[0]["id"] == "GigabitEthernet0/0"
-    assert result[0]["address"] == "192.168.1.1"
-    assert "mask" not in result[0] or result[0]["mask"] == "255.255.255.0"
+    ids = {r["id"] for r in result}
+    assert "GigabitEthernet0" in ids
+    assert result[0]["address"] == "192.168.1.1" or result[1].get("address") == "192.168.1.1"
 
 
-async def test_get_interfaces_wraps_single_dict(mock_client):
-    mock_client.rci_get.return_value = {"id": "GigabitEthernet0/0", "state": "up"}
+async def test_get_interfaces_wraps_list(mock_client):
+    mock_client.rci_get.return_value = [{"id": "GigabitEthernet0", "state": "up"}]
     result = await get_interfaces()
     assert isinstance(result, list)
     assert len(result) == 1
@@ -121,12 +121,12 @@ async def test_get_wifi_associations_dict_with_station_key(mock_client):
 
 async def test_get_routes(mock_client):
     mock_client.rci_get.return_value = [
-        {"dest": "0.0.0.0", "mask": "0.0.0.0", "gateway": "10.0.0.1", "interface": "PPPoE0", "metric": 1},
-        {"dest": "192.168.1.0", "mask": "255.255.255.0", "interface": "GigabitEthernet0/0"},
+        {"destination": "0.0.0.0/0", "gateway": "10.0.0.1", "interface": "PPPoE0", "metric": 1, "proto": "boot"},
+        {"destination": "192.168.1.0/24", "interface": "GigabitEthernet0/0", "proto": "kernel"},
     ]
     result = await get_routes()
     assert len(result) == 2
-    assert result[0]["destination"] == "0.0.0.0"
+    assert result[0]["destination"] == "0.0.0.0/0"
     assert result[0]["gateway"] == "10.0.0.1"
 
 
