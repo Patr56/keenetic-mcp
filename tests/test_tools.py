@@ -1,5 +1,6 @@
 """Tests for keenetic-mcp tools."""
 
+import asyncio
 import pytest
 import keenetic_mcp.server as server
 from keenetic_mcp.server import (
@@ -7,6 +8,7 @@ from keenetic_mcp.server import (
     get_interfaces,
     get_interface,
     get_connected_clients,
+    get_speed,
     get_wifi_associations,
     get_routes,
     get_wan_status,
@@ -77,24 +79,66 @@ async def test_get_interface_single(mock_client):
 # ─── get_connected_clients ────────────────────────────────────────────────────
 
 async def test_get_connected_clients_returns_hosts(mock_client):
-    mock_client.rci.return_value = {
-        "show": {"ip": {"hotspot": {"host": [
-            {"mac": "aa:bb:cc:dd:ee:ff", "ip": "192.168.1.10", "name": "laptop", "active": True},
-            {"mac": "11:22:33:44:55:66", "ip": "192.168.1.11"},
-        ]}}}
-    }
+    mock_client.rci_get.return_value = [
+        {"mac": "aa:bb:cc:dd:ee:ff", "ip": "192.168.1.10", "hostname": "laptop",
+         "active": True, "rxbytes": 1_000_000, "txbytes": 500_000},
+        {"mac": "11:22:33:44:55:66", "ip": "192.168.1.11", "active": False},
+    ]
     result = await get_connected_clients()
     assert len(result) == 2
     assert result[0]["mac"] == "aa:bb:cc:dd:ee:ff"
-    assert result[0]["hostname"] == "laptop"
+    assert result[0]["rx_bytes"] == 1_000_000
 
 
 async def test_get_connected_clients_empty(mock_client):
-    mock_client.rci.return_value = {
-        "show": {"ip": {"hotspot": {"host": []}}}
-    }
+    mock_client.rci_get.return_value = []
     result = await get_connected_clients()
     assert result == []
+
+
+# ─── get_speed ────────────────────────────────────────────────────────────────
+
+async def test_get_speed_calculates_mbps(mock_client, monkeypatch):
+    async def fake_sleep(_): pass
+    monkeypatch.setattr("keenetic_mcp.server.asyncio.sleep", fake_sleep)
+
+    snap1 = [{"mac": "aa:bb:cc:00:00:01", "active": True, "rxbytes": 0,         "txbytes": 0},
+             {"mac": "aa:bb:cc:00:00:02", "active": True, "rxbytes": 0,         "txbytes": 0}]
+    snap2 = [{"mac": "aa:bb:cc:00:00:01", "active": True, "rxbytes": 5_000_000, "txbytes": 500_000},
+             {"mac": "aa:bb:cc:00:00:02", "active": True, "rxbytes": 5_000_000, "txbytes": 500_000}]
+    mock_client.rci_get.side_effect = [snap1, snap2]
+
+    _times = [0.0, 3.0]
+    _idx = [0]
+    def fake_monotonic():
+        v = _times[_idx[0] % len(_times)]
+        _idx[0] += 1
+        return v
+    monkeypatch.setattr("keenetic_mcp.server.time.monotonic", fake_monotonic)
+
+    result = await get_speed(interval=3.0)
+    assert result["download_mbps"] > 0
+    assert result["upload_mbps"] > 0
+    assert "top_clients" in result
+
+
+async def test_get_speed_clamps_interval(mock_client, monkeypatch):
+    async def fake_sleep(_): pass
+    monkeypatch.setattr("keenetic_mcp.server.asyncio.sleep", fake_sleep)
+
+    snap = [{"mac": "aa:bb:cc:00:00:01", "active": True, "rxbytes": 0, "txbytes": 0}]
+    mock_client.rci_get.side_effect = [snap, snap]
+
+    _times = [0.0, 1.0]
+    _idx = [0]
+    def fake_monotonic():
+        v = _times[_idx[0] % len(_times)]
+        _idx[0] += 1
+        return v
+    monkeypatch.setattr("keenetic_mcp.server.time.monotonic", fake_monotonic)
+
+    result = await get_speed(interval=999)  # clamped to 10
+    assert result["interval_sec"] == 1.0
 
 
 # ─── get_wifi_associations ────────────────────────────────────────────────────

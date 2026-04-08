@@ -1,8 +1,10 @@
 """Keenetic Router MCP Server."""
 
+import asyncio
 import hashlib
 import os
 import re
+import time
 from typing import Any
 
 import httpx
@@ -186,13 +188,67 @@ async def get_interface(name: str) -> dict:
 
 @mcp.tool()
 async def get_connected_clients() -> list[dict]:
-    """List devices currently connected to the router (DHCP + ARP)."""
+    """List devices currently connected to the router with traffic stats (rx/tx bytes)."""
     async with _get_client() as client:
-        data = await client.rci({"show": {"ip": {"hotspot": {}}}})
-        hosts = data.get("show", {}).get("ip", {}).get("hotspot", {}).get("host", [])
+        hosts = await client.rci_get("show/ip/hotspot/host")
         if not isinstance(hosts, list):
             hosts = [hosts] if hosts else []
         return [_host_to_dict(h) for h in hosts]
+
+
+@mcp.tool()
+async def get_speed(interval: float = 3.0) -> dict:
+    """Measure current download/upload speed by sampling all client traffic counters.
+
+    Args:
+        interval: Sampling interval in seconds (1–10). Default 3.
+    """
+    interval = max(1.0, min(interval, 10.0))
+    async with _get_client() as client:
+        hosts1 = await client.rci_get("show/ip/hotspot/host")
+        t1 = time.monotonic()
+
+        await asyncio.sleep(interval)
+
+        hosts2 = await client.rci_get("show/ip/hotspot/host")
+        t2 = time.monotonic()
+
+    dt = t2 - t1
+
+    def _sum_bytes(hosts: list) -> tuple[int, int]:
+        rx = sum((h.get("rxbytes") or 0) for h in hosts if h.get("active"))
+        tx = sum((h.get("txbytes") or 0) for h in hosts if h.get("active"))
+        return rx, tx
+
+    rx1, tx1 = _sum_bytes(hosts1)
+    rx2, tx2 = _sum_bytes(hosts2)
+
+    dl_mbps = round((rx2 - rx1) / dt * 8 / 1_000_000, 2)
+    ul_mbps = round((tx2 - tx1) / dt * 8 / 1_000_000, 2)
+
+    # top active clients by current download
+    by_mac2 = {h["mac"]: h for h in hosts2 if "mac" in h}
+    by_mac1 = {h["mac"]: h for h in hosts1 if "mac" in h}
+    top = []
+    for mac, h2 in by_mac2.items():
+        if not h2.get("active"):
+            continue
+        h1 = by_mac1.get(mac)
+        if not h1:
+            continue
+        d_rx = ((h2.get("rxbytes") or 0) - (h1.get("rxbytes") or 0)) / dt * 8 / 1_000_000
+        d_tx = ((h2.get("txbytes") or 0) - (h1.get("txbytes") or 0)) / dt * 8 / 1_000_000
+        if d_rx + d_tx > 0.01:
+            name = h2.get("hostname") or h2.get("name") or mac
+            top.append({"name": name, "dl_mbps": round(d_rx, 2), "ul_mbps": round(d_tx, 2)})
+    top.sort(key=lambda x: x["dl_mbps"] + x["ul_mbps"], reverse=True)
+
+    return {
+        "download_mbps": dl_mbps,
+        "upload_mbps": ul_mbps,
+        "interval_sec": round(dt, 1),
+        "top_clients": top[:10],
+    }
 
 
 @mcp.tool()
@@ -287,7 +343,9 @@ def _host_to_dict(host: Any) -> dict:
         "interface": host.get("interface", {}).get("name") or host.get("interface") if isinstance(host.get("interface"), dict) else host.get("interface"),
         "active": host.get("active"),
         "registered": host.get("registered"),
-        "lease_expire": host.get("expires"),
+        "rx_bytes": host.get("rxbytes"),
+        "tx_bytes": host.get("txbytes"),
+        "uptime": host.get("uptime"),
     }.items() if v is not None}
 
 
