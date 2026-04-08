@@ -1,0 +1,245 @@
+"""Tests for keenetic-mcp tools."""
+
+import pytest
+import keenetic_mcp.server as server
+from keenetic_mcp.server import (
+    get_system_info,
+    get_interfaces,
+    get_interface,
+    get_connected_clients,
+    get_wifi_associations,
+    get_routes,
+    get_wan_status,
+    set_interface_state,
+    reboot,
+    configure,
+    _sanitize_error,
+)
+
+
+# ─── get_system_info ──────────────────────────────────────────────────────────
+
+async def test_get_system_info_returns_parsed_fields(mock_client):
+    mock_client.rci.return_value = {
+        "show": {
+            "version": {"model": "Keenetic Ultra", "release": "4.1.7", "arch": "mips"},
+            "system": {"uptime": 123456, "memory": 262144, "memory-free": 98304, "load": 12},
+        }
+    }
+    result = await get_system_info()
+    assert result["model"] == "Keenetic Ultra"
+    assert result["firmware"] == "4.1.7"
+    assert result["uptime"] == 123456
+    assert result["memory_free"] == 98304
+
+
+async def test_get_system_info_omits_none_fields(mock_client):
+    mock_client.rci.return_value = {
+        "show": {"version": {"model": "KN-1010"}, "system": {}}
+    }
+    result = await get_system_info()
+    assert "firmware" not in result
+    assert "uptime" not in result
+    assert result["model"] == "KN-1010"
+
+
+# ─── get_interfaces ───────────────────────────────────────────────────────────
+
+async def test_get_interfaces_returns_list(mock_client):
+    mock_client.rci_get.return_value = [
+        {"id": "GigabitEthernet0/0", "state": "up", "address": "192.168.1.1", "mask": "255.255.255.0"},
+        {"id": "Wireguard0", "state": "up"},
+    ]
+    result = await get_interfaces()
+    assert len(result) == 2
+    assert result[0]["id"] == "GigabitEthernet0/0"
+    assert result[0]["address"] == "192.168.1.1"
+    assert "mask" not in result[0] or result[0]["mask"] == "255.255.255.0"
+
+
+async def test_get_interfaces_wraps_single_dict(mock_client):
+    mock_client.rci_get.return_value = {"id": "GigabitEthernet0/0", "state": "up"}
+    result = await get_interfaces()
+    assert isinstance(result, list)
+    assert len(result) == 1
+
+
+async def test_get_interface_single(mock_client):
+    mock_client.rci_get.return_value = {
+        "id": "Wireguard0", "state": "up", "rxbytes": 1024, "txbytes": 2048
+    }
+    result = await get_interface("Wireguard0")
+    assert result["id"] == "Wireguard0"
+    assert result["rx_bytes"] == 1024
+    mock_client.rci_get.assert_called_once_with("show/interface/Wireguard0")
+
+
+# ─── get_connected_clients ────────────────────────────────────────────────────
+
+async def test_get_connected_clients_returns_hosts(mock_client):
+    mock_client.rci.return_value = {
+        "show": {"ip": {"hotspot": {"host": [
+            {"mac": "aa:bb:cc:dd:ee:ff", "ip": "192.168.1.10", "name": "laptop", "active": True},
+            {"mac": "11:22:33:44:55:66", "ip": "192.168.1.11"},
+        ]}}}
+    }
+    result = await get_connected_clients()
+    assert len(result) == 2
+    assert result[0]["mac"] == "aa:bb:cc:dd:ee:ff"
+    assert result[0]["hostname"] == "laptop"
+
+
+async def test_get_connected_clients_empty(mock_client):
+    mock_client.rci.return_value = {
+        "show": {"ip": {"hotspot": {"host": []}}}
+    }
+    result = await get_connected_clients()
+    assert result == []
+
+
+# ─── get_wifi_associations ────────────────────────────────────────────────────
+
+async def test_get_wifi_associations(mock_client):
+    mock_client.rci_get.return_value = [
+        {"mac": "de:ad:be:ef:00:01", "ssid": "HomeNet", "rssi": -65, "snr": 30},
+    ]
+    result = await get_wifi_associations()
+    assert result[0]["mac"] == "de:ad:be:ef:00:01"
+    assert result[0]["rssi"] == -65
+
+
+async def test_get_wifi_associations_dict_with_station_key(mock_client):
+    mock_client.rci_get.return_value = {
+        "station": [{"mac": "aa:00:00:00:00:01", "rssi": -70}]
+    }
+    result = await get_wifi_associations()
+    assert len(result) == 1
+    assert result[0]["rssi"] == -70
+
+
+# ─── get_routes ───────────────────────────────────────────────────────────────
+
+async def test_get_routes(mock_client):
+    mock_client.rci_get.return_value = [
+        {"dest": "0.0.0.0", "mask": "0.0.0.0", "gateway": "10.0.0.1", "interface": "PPPoE0", "metric": 1},
+        {"dest": "192.168.1.0", "mask": "255.255.255.0", "interface": "GigabitEthernet0/0"},
+    ]
+    result = await get_routes()
+    assert len(result) == 2
+    assert result[0]["destination"] == "0.0.0.0"
+    assert result[0]["gateway"] == "10.0.0.1"
+
+
+# ─── get_wan_status ───────────────────────────────────────────────────────────
+
+async def test_get_wan_status_returns_dict(mock_client):
+    mock_client.rci_get.return_value = {"internet": True, "provider": "PPPoE0"}
+    result = await get_wan_status()
+    assert result["internet"] is True
+
+
+# ─── set_interface_state ──────────────────────────────────────────────────────
+
+async def test_set_interface_up(mock_client):
+    mock_client.rci.return_value = {}
+    result = await set_interface_state("GigabitEthernet0/1", up=True)
+    assert result["state"] == "up"
+    mock_client.rci.assert_called_once_with(
+        {"interface": {"GigabitEthernet0/1": {"up": True}}}
+    )
+
+
+async def test_set_interface_down(mock_client):
+    result = await set_interface_state("GigabitEthernet0/1", up=False)
+    assert result["state"] == "down"
+    mock_client.rci.assert_called_once_with(
+        {"interface": {"GigabitEthernet0/1": {"down": True}}}
+    )
+
+
+async def test_set_interface_blocked_in_safe_mode(mock_client):
+    configure(safe_mode=True)
+    with pytest.raises(PermissionError, match="safe mode"):
+        await set_interface_state("GigabitEthernet0/1", up=False)
+
+
+# ─── reboot ───────────────────────────────────────────────────────────────────
+
+async def test_reboot_sends_command(mock_client):
+    result = await reboot()
+    assert "reboot" in result["status"]
+    mock_client.rci.assert_called_once_with({"system": {"reboot": {}}})
+
+
+async def test_reboot_blocked_in_safe_mode(mock_client):
+    configure(safe_mode=True)
+    with pytest.raises(PermissionError, match="safe mode"):
+        await reboot()
+
+
+# ─── safe mode via env var ────────────────────────────────────────────────────
+
+async def test_safe_mode_via_env_var(mock_client, monkeypatch):
+    monkeypatch.setenv("KEENETIC_SAFE_MODE", "true")
+    with pytest.raises(PermissionError):
+        await reboot()
+
+
+async def test_safe_mode_env_var_false_allows_write(mock_client, monkeypatch):
+    monkeypatch.setenv("KEENETIC_SAFE_MODE", "false")
+    result = await reboot()
+    assert result is not None
+
+
+# ─── credentials validation ───────────────────────────────────────────────────
+
+async def test_missing_host_raises(monkeypatch):
+    monkeypatch.delenv("KEENETIC_HOST", raising=False)
+    monkeypatch.setenv("KEENETIC_PASS", "pass")
+    with pytest.raises(RuntimeError, match="KEENETIC_HOST"):
+        await get_system_info()
+
+
+async def test_missing_pass_raises(monkeypatch):
+    monkeypatch.setenv("KEENETIC_HOST", "192.168.1.1")
+    monkeypatch.delenv("KEENETIC_PASS", raising=False)
+    with pytest.raises(RuntimeError, match="KEENETIC_PASS"):
+        await get_system_info()
+
+
+# ─── error sanitization ───────────────────────────────────────────────────────
+
+def test_sanitize_error_redacts_password():
+    err = Exception("Auth failed: password=my_secret_pass status=401")
+    result = _sanitize_error(err)
+    assert "my_secret_pass" not in result
+    assert "password=<redacted>" in result
+
+
+def test_sanitize_error_redacts_token():
+    err = Exception("Request failed token=abc123xyz status=403")
+    result = _sanitize_error(err)
+    assert "abc123xyz" not in result
+
+
+def test_sanitize_error_preserves_other_info():
+    err = Exception("Connection refused to 192.168.1.1:80")
+    result = _sanitize_error(err)
+    assert "192.168.1.1" in result
+    assert "Connection refused" in result
+
+
+# ─── _sanitize_error in configure priority ───────────────────────────────────
+
+async def test_configure_overrides_env_safe_mode(mock_client, monkeypatch):
+    monkeypatch.setenv("KEENETIC_SAFE_MODE", "true")
+    configure(safe_mode=False)  # explicit False wins over env
+    result = await reboot()
+    assert result is not None
+
+
+async def test_configure_none_defers_to_env(mock_client, monkeypatch):
+    monkeypatch.setenv("KEENETIC_SAFE_MODE", "1")
+    configure(safe_mode=None)
+    with pytest.raises(PermissionError):
+        await reboot()
