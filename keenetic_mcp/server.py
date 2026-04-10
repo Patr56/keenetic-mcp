@@ -280,12 +280,77 @@ async def get_routes() -> list[dict]:
 
 # ─── WAN / internet ───────────────────────────────────────────────────────────
 
+# Interface types that represent WAN or VPN uplinks (not LAN/bridge/AP/port).
+# GigabitEthernet is handled separately: counted as WAN only when it has an IP.
+_WAN_TYPES = frozenset({"UsbQmi", "CdcEthernet", "WifiStation", "Wireguard", "PPTP", "PPPoE", "L2TP"})
+
+
+def _is_wan_interface(iface: dict) -> bool:
+    """Return True if the interface is an active WAN or VPN uplink."""
+    if iface.get("link") != "up":
+        return False
+    iface_type = iface.get("type", "")
+    if iface_type in _WAN_TYPES:
+        return True
+    # A GigabitEthernet port acting as WAN has an IP assigned directly to it
+    if iface_type == "GigabitEthernet" and iface.get("address"):
+        return True
+    return False
+
+
 @mcp.tool()
 async def get_wan_status() -> dict:
     """Get internet connection status for all WAN providers."""
     async with _get_client() as client:
         data = await client.rci_get("show/internet/status")
         return data if isinstance(data, dict) else {"raw": data}
+
+
+@mcp.tool()
+async def get_wan_speed() -> list[dict]:
+    """Get current download/upload speed per WAN/VPN interface.
+
+    Uses the router's built-in real-time speed counters (rxspeed/txspeed from
+    show/interface/stat) — returns instantly without any sampling delay.
+    """
+    async with _get_client() as client:
+        # Step 1: identify active WAN interfaces
+        ifaces_raw = await client.rci_get("show/interface")
+        if isinstance(ifaces_raw, dict):
+            ifaces = {k: v for k, v in ifaces_raw.items() if isinstance(v, dict)}
+        elif isinstance(ifaces_raw, list):
+            ifaces = {i.get("id", str(idx)): i for idx, i in enumerate(ifaces_raw) if isinstance(i, dict)}
+        else:
+            ifaces = {}
+
+        wan_names = [name for name, iface in ifaces.items() if _is_wan_interface(iface)]
+        if not wan_names:
+            return []
+
+        # Step 2: fetch live speed stats (rxspeed/txspeed in bytes/sec)
+        data = await client.rci({"show": {"interface": {"stat": [{"name": n} for n in wan_names]}}})
+        stats = data.get("show", {}).get("interface", {}).get("stat", [])
+        if not isinstance(stats, list):
+            stats = [stats] if stats else []
+
+    result = []
+    for name, stat in zip(wan_names, stats):
+        if not isinstance(stat, dict):
+            continue
+        iface = ifaces.get(name, {})
+        dl_mbps = round((stat.get("rxspeed") or 0) * 8 / 1_000_000, 2)
+        ul_mbps = round((stat.get("txspeed") or 0) * 8 / 1_000_000, 2)
+        entry: dict[str, Any] = {
+            "interface": name,
+            "type": iface.get("type"),
+            "dl_mbps": dl_mbps,
+            "ul_mbps": ul_mbps,
+        }
+        if iface.get("description"):
+            entry["description"] = iface["description"]
+        result.append(entry)
+    result.sort(key=lambda x: x["dl_mbps"] + x["ul_mbps"], reverse=True)
+    return result
 
 
 # ─── DNS routing ──────────────────────────────────────────────────────────────

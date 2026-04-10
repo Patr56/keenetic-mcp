@@ -9,6 +9,7 @@ from keenetic_mcp.server import (
     get_interface,
     get_connected_clients,
     get_speed,
+    get_wan_speed,
     get_wifi_associations,
     get_routes,
     get_wan_status,
@@ -149,6 +150,94 @@ async def test_get_speed_clamps_interval(mock_client, monkeypatch):
 
     result = await get_speed(interval=999)  # clamped to 10
     assert result["interval_sec"] == 1.0
+
+
+# ─── get_wan_speed ────────────────────────────────────────────────────────────
+
+# Shared ifaces dict for get_wan_speed tests
+_IFACES = {
+    "UsbQmi0":          {"id": "UsbQmi0",          "type": "UsbQmi",          "link": "up", "description": "Beeline-big"},
+    "GigabitEthernet1": {"id": "GigabitEthernet1", "type": "GigabitEthernet", "link": "up", "address": "192.168.8.133"},
+    "Wireguard1":       {"id": "Wireguard1",        "type": "Wireguard",       "link": "up", "description": "awg"},
+    "Bridge0":          {"id": "Bridge0",           "type": "Bridge",          "link": "up"},
+}
+_STATS = [
+    {"rxspeed": 1_000_000, "txspeed": 500_000},   # UsbQmi0
+    {"rxspeed":     1_000, "txspeed":     500},   # GigabitEthernet1
+    {"rxspeed":    50_000, "txspeed":  25_000},   # Wireguard1
+    # Bridge0 is excluded by _is_wan_interface, so no stat for it
+]
+_RCI_STAT_RESPONSE = {"show": {"interface": {"stat": _STATS}}}
+
+
+async def test_get_wan_speed_returns_wan_interfaces_only(mock_client):
+    mock_client.rci_get.return_value = _IFACES
+    mock_client.rci.return_value = _RCI_STAT_RESPONSE
+
+    result = await get_wan_speed()
+    ids = {r["interface"] for r in result}
+    assert "UsbQmi0" in ids
+    assert "GigabitEthernet1" in ids
+    assert "Wireguard1" in ids
+    assert "Bridge0" not in ids  # LAN bridge must be excluded
+
+
+async def test_get_wan_speed_calculates_mbps(mock_client):
+    mock_client.rci_get.return_value = _IFACES
+    mock_client.rci.return_value = _RCI_STAT_RESPONSE
+
+    result = await get_wan_speed()
+    usb = next(r for r in result if r["interface"] == "UsbQmi0")
+    # rxspeed=1_000_000 bytes/s → 8.0 Mbit/s
+    assert usb["dl_mbps"] == 8.0
+    assert usb["ul_mbps"] == 4.0
+
+
+async def test_get_wan_speed_sorted_by_total(mock_client):
+    mock_client.rci_get.return_value = _IFACES
+    mock_client.rci.return_value = _RCI_STAT_RESPONSE
+
+    result = await get_wan_speed()
+    totals = [r["dl_mbps"] + r["ul_mbps"] for r in result]
+    assert totals == sorted(totals, reverse=True)
+
+
+async def test_get_wan_speed_gigabit_without_ip_excluded(mock_client):
+    mock_client.rci_get.return_value = {
+        "GigabitEthernet0": {"id": "GigabitEthernet0", "type": "GigabitEthernet", "link": "up"},
+        # no address → LAN port, excluded
+    }
+    mock_client.rci.return_value = {"show": {"interface": {"stat": []}}}
+
+    result = await get_wan_speed()
+    assert result == []
+
+
+async def test_get_wan_speed_interface_down_excluded(mock_client):
+    mock_client.rci_get.return_value = {
+        "PPTP0": {"id": "PPTP0", "type": "PPTP", "link": "down"},
+    }
+    mock_client.rci.return_value = {"show": {"interface": {"stat": []}}}
+
+    result = await get_wan_speed()
+    assert result == []
+
+
+async def test_get_wan_speed_no_wan_interfaces(mock_client):
+    mock_client.rci_get.return_value = {}
+    result = await get_wan_speed()
+    assert result == []
+
+
+async def test_get_wan_speed_description_included(mock_client):
+    mock_client.rci_get.return_value = _IFACES
+    mock_client.rci.return_value = _RCI_STAT_RESPONSE
+
+    result = await get_wan_speed()
+    usb = next(r for r in result if r["interface"] == "UsbQmi0")
+    assert usb.get("description") == "Beeline-big"
+    ge = next(r for r in result if r["interface"] == "GigabitEthernet1")
+    assert "description" not in ge  # no description field in iface dict
 
 
 # ─── get_wifi_associations ────────────────────────────────────────────────────
