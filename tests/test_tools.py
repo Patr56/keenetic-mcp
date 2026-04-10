@@ -12,6 +12,16 @@ from keenetic_mcp.server import (
     get_wifi_associations,
     get_routes,
     get_wan_status,
+    get_domain_lists,
+    get_domain_list,
+    get_dns_routes,
+    add_dns_route,
+    delete_dns_route,
+    set_domain_list,
+    add_domains,
+    remove_domains,
+    create_domain_list,
+    delete_domain_list,
     set_interface_state,
     reboot,
     configure,
@@ -180,6 +190,165 @@ async def test_get_wan_status_returns_dict(mock_client):
     mock_client.rci_get.return_value = {"internet": True, "provider": "PPPoE0"}
     result = await get_wan_status()
     assert result["internet"] is True
+
+
+# ─── domain lists ────────────────────────────────────────────────────────────
+
+FQDN_GROUPS = {
+    "show": {"sc": {"object-group": {"fqdn": {
+        "domain-list0": {"description": "XEGARE", "include": [{"address": "xegare.com"}]},
+        "domain-list1": {"description": "steam",  "include": [{"address": "steampowered.com"}, {"address": "steamcommunity.com"}]},
+    }}}}
+}
+
+async def test_get_domain_lists(mock_client):
+    mock_client.rci.return_value = FQDN_GROUPS
+    result = await get_domain_lists()
+    assert len(result) == 2
+    names = {r["name"] for r in result}
+    assert "steam" in names
+    assert "XEGARE" in names
+    steam = next(r for r in result if r["name"] == "steam")
+    assert steam["count"] == 2
+    assert steam["key"] == "domain-list1"
+
+
+async def test_get_domain_list(mock_client):
+    mock_client.rci.return_value = FQDN_GROUPS
+    result = await get_domain_list("steam")
+    assert result["name"] == "steam"
+    assert "steampowered.com" in result["entries"]
+
+
+async def test_get_domain_list_by_key(mock_client):
+    mock_client.rci.return_value = FQDN_GROUPS
+    result = await get_domain_list("domain-list1")
+    assert result["name"] == "steam"
+
+
+async def test_get_domain_list_not_found(mock_client):
+    mock_client.rci.return_value = FQDN_GROUPS
+    with pytest.raises(ValueError, match="not found"):
+        await get_domain_list("nonexistent")
+
+
+async def test_set_domain_list(mock_client):
+    mock_client.rci.side_effect = [FQDN_GROUPS, {}]
+    result = await set_domain_list("steam", ["steampowered.com", "newdomain.com"])
+    assert result["count"] == 2
+    assert result["key"] == "domain-list1"
+
+
+async def test_set_domain_list_safe_mode(mock_client):
+    configure(safe_mode=True)
+    with pytest.raises(PermissionError):
+        await set_domain_list("steam", ["example.com"])
+
+
+async def test_add_domains(mock_client):
+    mock_client.rci.side_effect = [FQDN_GROUPS, {}]
+    result = await add_domains("steam", ["newdomain.com"])
+    assert result["added"] == 1
+    assert result["total"] == 3
+
+
+async def test_add_domains_deduplicates(mock_client):
+    mock_client.rci.side_effect = [FQDN_GROUPS, {}]
+    result = await add_domains("steam", ["steampowered.com"])  # already exists
+    assert result["added"] == 0
+    assert result["total"] == 2
+
+
+async def test_remove_domains(mock_client):
+    mock_client.rci.side_effect = [FQDN_GROUPS, {}]
+    result = await remove_domains("steam", ["steampowered.com"])
+    assert result["removed"] == 1
+    assert result["total"] == 1
+
+
+async def test_remove_domains_nonexistent_is_noop(mock_client):
+    mock_client.rci.side_effect = [FQDN_GROUPS, {}]
+    result = await remove_domains("steam", ["notinlist.com"])
+    assert result["removed"] == 0
+
+
+async def test_create_domain_list(mock_client):
+    mock_client.rci.side_effect = [FQDN_GROUPS, {}, {}]
+    result = await create_domain_list("mylist", ["example.com"])
+    assert result["created"] == "mylist"
+    assert result["key"] == "domain-list2"  # next unused after list0, list1
+    assert result["count"] == 1
+
+
+async def test_delete_domain_list(mock_client):
+    mock_client.rci.side_effect = [FQDN_GROUPS, {}, {}]
+    result = await delete_domain_list("steam")
+    assert result["deleted"] == "steam"
+    assert result["key"] == "domain-list1"
+
+
+async def test_delete_domain_list_safe_mode(mock_client):
+    configure(safe_mode=True)
+    with pytest.raises(PermissionError):
+        await delete_domain_list("steam")
+
+
+# ─── DNS routes ───────────────────────────────────────────────────────────────
+
+DNS_ROUTES_DATA = {
+    "show": {"sc": {
+        "dns-proxy": {"route": [
+            {"index": "abc123", "group": "domain-list1", "interface": "Wireguard0", "auto": True},
+            {"index": "def456", "group": "domain-list0", "interface": "GigabitEthernet1", "auto": False, "disable": True},
+        ]},
+        "object-group": {"fqdn": {
+            "domain-list0": {"description": "XEGARE"},
+            "domain-list1": {"description": "steam"},
+        }},
+    }}
+}
+
+
+async def test_get_dns_routes(mock_client):
+    mock_client.rci.return_value = DNS_ROUTES_DATA
+    result = await get_dns_routes()
+    assert len(result) == 2
+    assert result[0]["list_name"] == "steam"
+    assert result[0]["interface"] == "Wireguard0"
+    assert result[0]["enabled"] is True
+    assert result[1]["enabled"] is False
+
+
+async def test_add_dns_route(mock_client):
+    mock_client.rci.side_effect = [
+        FQDN_GROUPS,  # _resolve_list_key
+        {},           # rci batch (add + save)
+        {"show": {"sc": {"dns-proxy": {"route": [
+            {"index": "new999", "group": "domain-list1", "interface": "Wireguard0"}
+        ]}}}},  # read back
+    ]
+    result = await add_dns_route("steam", "Wireguard0")
+    assert result["created"] is True
+    assert result["index"] == "new999"
+
+
+async def test_add_dns_route_safe_mode(mock_client):
+    configure(safe_mode=True)
+    with pytest.raises(PermissionError):
+        await add_dns_route("steam", "Wireguard0")
+
+
+async def test_delete_dns_route(mock_client):
+    mock_client.rci.return_value = {}
+    result = await delete_dns_route("abc123")
+    assert result["deleted"] is True
+    assert result["index"] == "abc123"
+
+
+async def test_delete_dns_route_safe_mode(mock_client):
+    configure(safe_mode=True)
+    with pytest.raises(PermissionError):
+        await delete_dns_route("abc123")
 
 
 # ─── set_interface_state ──────────────────────────────────────────────────────

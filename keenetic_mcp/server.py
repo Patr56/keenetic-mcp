@@ -73,8 +73,11 @@ class KeeneticClient:
         )
         auth_resp.raise_for_status()
 
-    async def rci(self, payload: dict) -> dict:
-        """Send a batched RCI command (POST /rci/) and return the response."""
+    async def rci(self, payload: dict | list) -> Any:
+        """Send an RCI command (POST /rci/) and return the response.
+
+        Accepts a single command dict or a batch list of commands.
+        """
         assert self._http is not None
         resp = await self._http.post("/rci/", json=payload)
         resp.raise_for_status()
@@ -283,6 +286,267 @@ async def get_wan_status() -> dict:
     async with _get_client() as client:
         data = await client.rci_get("show/internet/status")
         return data if isinstance(data, dict) else {"raw": data}
+
+
+# ─── DNS routing ──────────────────────────────────────────────────────────────
+
+async def _fetch_fqdn_groups(client: KeeneticClient) -> dict[str, dict]:
+    """Return {internal_key: obj} for all FQDN object groups."""
+    data = await client.rci({"show": {"sc": {"object-group": {"fqdn": {}}}}})
+    return data.get("show", {}).get("sc", {}).get("object-group", {}).get("fqdn", {})
+
+
+async def _resolve_list_key(client: KeeneticClient, name: str, groups: dict | None = None) -> str:
+    """Resolve display name or internal key to internal key. Raises ValueError if not found."""
+    if groups is None:
+        groups = await _fetch_fqdn_groups(client)
+    if name in groups:
+        return name
+    for key, obj in groups.items():
+        if isinstance(obj, dict) and obj.get("description") == name:
+            return key
+    available = [obj.get("description", k) for k, obj in groups.items() if isinstance(obj, dict)]
+    raise ValueError(f"Domain list '{name}' not found. Available: {available}")
+
+
+async def _read_list_entries(client: KeeneticClient, key: str, groups: dict | None = None) -> tuple[str, list[str]]:
+    """Return (description, [address, ...]) for a domain list key."""
+    if groups is None:
+        groups = await _fetch_fqdn_groups(client)
+    obj = groups.get(key, {})
+    description = obj.get("description", key) if isinstance(obj, dict) else key
+    raw = obj.get("include", []) if isinstance(obj, dict) else []
+    if not isinstance(raw, list):
+        raw = [raw] if raw else []
+    return description, [e["address"] for e in raw if isinstance(e, dict) and e.get("address")]
+
+
+async def _write_list_entries(client: KeeneticClient, key: str, description: str, entries: list[str]) -> None:
+    """Replace domain list entries atomically and save config."""
+    await client.rci([
+        {"object-group": {"fqdn": {key: {"include": {"no": True}}}}},
+        {"object-group": {"fqdn": {key: {
+            "description": description,
+            "include": [{"address": e} for e in entries],
+        }}}},
+        {"system": {"configuration": {"save": {}}}},
+    ])
+
+
+@mcp.tool()
+async def get_domain_lists() -> list[dict]:
+    """List all domain name lists with their names and entry counts."""
+    async with _get_client() as client:
+        groups = await _fetch_fqdn_groups(client)
+        result = []
+        for key, obj in groups.items():
+            if not isinstance(obj, dict):
+                continue
+            raw = obj.get("include", [])
+            if not isinstance(raw, list):
+                raw = [raw] if raw else []
+            result.append({
+                "name": obj.get("description", key),
+                "key": key,
+                "count": len(raw),
+            })
+        return result
+
+
+@mcp.tool()
+async def get_domain_list(name: str) -> dict:
+    """Get all entries (domains/IPs) in a domain list.
+
+    Args:
+        name: List display name (e.g. "steam") or internal key (e.g. "domain-list1").
+    """
+    async with _get_client() as client:
+        key = await _resolve_list_key(client, name)
+        description, entries = await _read_list_entries(client, key)
+        return {"name": description, "key": key, "entries": entries}
+
+
+@mcp.tool()
+async def get_dns_routes() -> list[dict]:
+    """List DNS routing rules: which domain list routes through which interface."""
+    async with _get_client() as client:
+        data = await client.rci({"show": {"sc": {
+            "dns-proxy": {"route": {}},
+            "object-group": {"fqdn": {}},
+        }}})
+        sc = data.get("show", {}).get("sc", {})
+        routes = sc.get("dns-proxy", {}).get("route", [])
+        if not isinstance(routes, list):
+            routes = [routes] if routes else []
+        fqdn = sc.get("object-group", {}).get("fqdn", {})
+        key_to_name = {k: v.get("description", k) for k, v in fqdn.items() if isinstance(v, dict)}
+        return [{k: v for k, v in {
+            "index": r.get("index"),
+            "list_name": key_to_name.get(r.get("group", ""), r.get("group")),
+            "list_key": r.get("group"),
+            "interface": r.get("interface"),
+            "gateway": r.get("gateway") or None,
+            "auto": r.get("auto"),
+            "enabled": not r.get("disable", False),
+            "comment": r.get("comment") or None,
+        }.items() if v is not None} for r in routes]
+
+
+@mcp.tool()
+async def add_dns_route(
+    list_name: str,
+    interface: str,
+    gateway: str = "",
+    auto: bool = True,
+    enabled: bool = True,
+) -> dict:
+    """Add a DNS routing rule (domain list → interface/gateway).
+
+    Args:
+        list_name: Domain list display name (e.g. "steam") or internal key.
+        interface: Interface name, e.g. "Wireguard0" or "GigabitEthernet1".
+        gateway: Optional gateway IP. Leave empty to use the interface default.
+        auto: Apply route only when the interface is available. Default True.
+        enabled: Whether the rule is active. Default True.
+    """
+    _assert_writable()
+    async with _get_client() as client:
+        key = await _resolve_list_key(client, list_name)
+        await client.rci([
+            {"dns-proxy": {"route": {
+                "group": key,
+                "interface": interface,
+                "gateway": gateway,
+                "auto": auto,
+                "disable": not enabled,
+            }}},
+            {"system": {"configuration": {"save": {}}}},
+        ])
+        # read back to find the created rule's index
+        routes_data = await client.rci({"show": {"sc": {"dns-proxy": {"route": {}}}}})
+        routes = routes_data.get("show", {}).get("sc", {}).get("dns-proxy", {}).get("route", [])
+        if not isinstance(routes, list):
+            routes = [routes] if routes else []
+        for r in reversed(routes):
+            if r.get("group") == key and r.get("interface") == interface:
+                return {"created": True, "index": r.get("index"), "list_name": list_name, "interface": interface}
+        return {"created": True, "list_name": list_name, "interface": interface}
+
+
+@mcp.tool()
+async def delete_dns_route(index: str) -> dict:
+    """Delete a DNS routing rule by its index hash.
+
+    Use get_dns_routes() to find the index of the rule to delete.
+
+    Args:
+        index: Rule index hash from get_dns_routes().
+    """
+    _assert_writable()
+    async with _get_client() as client:
+        await client.rci([
+            {"dns-proxy": {"route": {"index": index, "no": True}}},
+            {"system": {"configuration": {"save": {}}}},
+        ])
+        return {"deleted": True, "index": index}
+
+
+@mcp.tool()
+async def set_domain_list(name: str, entries: list[str]) -> dict:
+    """Replace all entries in a domain list (full overwrite).
+
+    Args:
+        name: List display name (e.g. "steam") or internal key.
+        entries: New list of domain names or IP addresses.
+    """
+    _assert_writable()
+    async with _get_client() as client:
+        groups = await _fetch_fqdn_groups(client)
+        key = await _resolve_list_key(client, name, groups)
+        description, _ = await _read_list_entries(client, key, groups)
+        await _write_list_entries(client, key, description, entries)
+        return {"updated": description, "key": key, "count": len(entries)}
+
+
+@mcp.tool()
+async def add_domains(name: str, domains: list[str]) -> dict:
+    """Add domains or IPs to an existing domain list (preserves existing entries).
+
+    Args:
+        name: List display name (e.g. "steam") or internal key.
+        domains: Domain names or IPs to add (duplicates are ignored).
+    """
+    _assert_writable()
+    async with _get_client() as client:
+        groups = await _fetch_fqdn_groups(client)
+        key = await _resolve_list_key(client, name, groups)
+        description, existing = await _read_list_entries(client, key, groups)
+        merged = list(dict.fromkeys(existing + [d for d in domains if d not in existing]))
+        await _write_list_entries(client, key, description, merged)
+        return {"updated": description, "key": key, "added": len(merged) - len(existing), "total": len(merged)}
+
+
+@mcp.tool()
+async def remove_domains(name: str, domains: list[str]) -> dict:
+    """Remove specific domains or IPs from a domain list.
+
+    Args:
+        name: List display name (e.g. "steam") or internal key.
+        domains: Domain names or IPs to remove.
+    """
+    _assert_writable()
+    async with _get_client() as client:
+        groups = await _fetch_fqdn_groups(client)
+        key = await _resolve_list_key(client, name, groups)
+        description, existing = await _read_list_entries(client, key, groups)
+        remove_set = set(domains)
+        filtered = [e for e in existing if e not in remove_set]
+        await _write_list_entries(client, key, description, filtered)
+        return {"updated": description, "key": key, "removed": len(existing) - len(filtered), "total": len(filtered)}
+
+
+@mcp.tool()
+async def create_domain_list(name: str, entries: list[str] | None = None) -> dict:
+    """Create a new domain name list.
+
+    Args:
+        name: Display name for the new list.
+        entries: Optional initial list of domain names or IPs.
+    """
+    _assert_writable()
+    async with _get_client() as client:
+        groups = await _fetch_fqdn_groups(client)
+        # find unused key: domain-listN
+        used = {k for k in groups if k.startswith("domain-list")}
+        n = 0
+        while f"domain-list{n}" in used:
+            n += 1
+        key = f"domain-list{n}"
+        await client.rci([
+            {"object-group": {"fqdn": {key: {
+                "description": name,
+                "include": [{"address": e} for e in (entries or [])],
+            }}}},
+            {"system": {"configuration": {"save": {}}}},
+        ])
+        return {"created": name, "key": key, "count": len(entries or [])}
+
+
+@mcp.tool()
+async def delete_domain_list(name: str) -> dict:
+    """Delete a domain name list. Also removes any routing rules that use it.
+
+    Args:
+        name: List display name (e.g. "steam") or internal key.
+    """
+    _assert_writable()
+    async with _get_client() as client:
+        key = await _resolve_list_key(client, name)
+        await client.rci([
+            {"object-group": {"fqdn": {key: {"no": True}}}},
+            {"system": {"configuration": {"save": {}}}},
+        ])
+        return {"deleted": name, "key": key}
 
 
 # ─── Write operations ─────────────────────────────────────────────────────────
